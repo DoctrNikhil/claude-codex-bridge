@@ -146,8 +146,170 @@ class BridgeTests(unittest.TestCase):
             bridge.listen(args, self.store)
         events = [json.loads(line) for line in out.getvalue().splitlines()]
         self.assertEqual([e["event"] for e in events], ["listening", "message", "turn_complete"])
-        self.assertEqual((events[1]["text"], events[2]["index"]), ("PONG", 3))
+        self.assertEqual((events[1]["text"], events[2]["index"], events[2]["reply"]), ("PONG", 3, "PONG"))
         app.assert_not_called()
+
+    def test_prepare_new_accepts_navigation_to_new_uuid(self):
+        app = object.__new__(bridge.App)
+        from unittest.mock import Mock
+        app.cdp = Mock()
+        app.cdp.evaluate.return_value = True
+        states = iter([
+            {"url": f"http://127.0.0.1:9000/c/{ID}", "draft": "", "input": True, "stop": False},
+            {"url": "http://127.0.0.1:9000/c/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+             "draft": "", "input": True, "stop": False},
+        ])
+        app.state = lambda: next(states)
+        app.prepare("new", float("inf"))
+        js = app.cdp.evaluate.call_args[0][0]
+        self.assertIn("new-conversation-button", js)
+        self.assertIn("New Conversation", js)
+
+    def test_submit_accepts_normalized_whitespace_when_send_enabled(self):
+        app = object.__new__(bridge.App)
+        from unittest.mock import Mock
+        app.cdp = Mock()
+        app.cdp.evaluate.return_value = True
+        states = iter([
+            {"draft": "", "input": True, "stop": False, "send": False},
+            {"draft": "line1 line2", "input": True, "stop": False, "send": True},
+            {"draft": "line1 line2", "input": True, "stop": False, "send": True},
+        ])
+        app.state = lambda: next(states)
+        app.submit("line1\n\nline2")
+
+    def test_wait_reply_exits_when_busy_turn_returns_idle_without_text(self):
+        out = io.StringIO()
+        idle_seq = iter([False, True, True, True, True, True])
+        with patch.object(self.store, "idle", side_effect=lambda _: next(idle_seq)), \
+             patch.object(bridge.time, "monotonic", side_effect=itertools.count(0, 0.5)), \
+             patch.object(bridge.time, "sleep"), redirect_stdout(out):
+            bridge.wait_reply(self.store, ID, 3, 20, 0.1)
+        events = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(events[-1]["event"], "turn_complete")
+        self.assertEqual(events[-1]["reply"], "")
+        self.assertIn("without a visible assistant reply", events[-1]["note"])
+
+    def test_pick_page_matches_by_url_or_workspace(self):
+        p1 = {"id": "p1", "title": "alpha - Antigravity", "url": "http://127.0.0.1:1/"}
+        p2 = {"id": "p2", "title": "beta - Antigravity", "url": f"http://127.0.0.1:1/c/{ID}"}
+        self.assertEqual(bridge._pick_page([p1, p2], ident=ID)["id"], "p2")
+        p2_plain = {"id": "p2", "title": "myproj - Antigravity", "url": "http://127.0.0.1:1/"}
+        self.assertEqual(bridge._pick_page([p1, p2_plain], workspace_uris="file:///D:/work/myproj")["id"], "p2")
+
+    def test_cdp_handshake_rejects_wrong_case_accept_and_extracts_exception_desc(self):
+        import base64
+        import hashlib
+        from cdp import CDP, BridgeError
+
+        captured = {}
+
+        class FakeSock:
+            def __init__(self):
+                self.sent = bytearray()
+                self.chunks = []
+
+            def sendall(self, data):
+                self.sent.extend(data)
+                if not self.chunks:
+                    for ln in data.decode().split("\r\n"):
+                        if ln.lower().startswith("sec-websocket-key:"):
+                            k = ln.split(":", 1)[1].strip()
+                            acc = base64.b64encode(
+                                hashlib.sha1((k + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                            ).decode()
+                            captured["accept"] = acc
+                            self.chunks.append(
+                                f"HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: {acc.swapcase()}\r\n\r\n".encode()
+                            )
+
+            def recv(self, _):
+                return self.chunks.pop(0) if self.chunks else b""
+
+            def close(self):
+                captured["closed"] = True
+
+        with patch("cdp.socket.create_connection", return_value=FakeSock()):
+            with self.assertRaisesRegex(BridgeError, "rejected"):
+                CDP("ws://127.0.0.1:9222/devtools/page/1")
+        self.assertTrue(captured.get("closed"))
+
+        cdp_obj = object.__new__(CDP)
+        cdp_obj.call = lambda m, p: {"exceptionDetails": {"text": "Uncaught", "exception": {"description": "TypeError: boom"}}}
+        with self.assertRaisesRegex(BridgeError, "TypeError: boom"):
+            cdp_obj.evaluate("bad()")
+
+    def test_sidecar_relay_end_to_end_without_remote_debugging_port(self):
+        import os
+        import threading
+        import antigravity_sidecar as sidecar
+
+        relay_file = self.root / "antigravity-relay.json"
+        fake_ls = self.root / "language_server.exe"
+        fake_ls.write_text("stub", encoding="utf-8")
+        srv = sidecar.RelayServer(("127.0.0.1", 0), "secret-tok", str(fake_ls))
+        port = srv.server_address[1]
+        sidecar.write_relay_info(relay_file, port, "secret-tok", str(fake_ls))
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        try:
+            with patch.dict(os.environ, {
+                "AGENT_BRIDGE_HOME": str(self.root),
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:59999",
+                "ANTIGRAVITY_CSRF_TOKEN": "mem-only-csrf",
+            }):
+                # Token must never be written to relay file
+                self.assertNotIn("mem-only-csrf", relay_file.read_text(encoding="utf-8"))
+                relay = bridge.discover_sidecar(relay_file)
+                self.assertEqual(relay["port"], port)
+
+                # Doctor passes READY with sidecar even when CDP DevToolsActivePort is missing
+                out = io.StringIO()
+                err = io.StringIO()
+                from contextlib import redirect_stderr
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = bridge.dispatch(self.args(cmd="doctor"))
+                doc = json.loads(out.getvalue())
+                self.assertEqual(rc, 0)
+                self.assertTrue(doc["ready"])
+                self.assertTrue(doc["sidecar_ready"])
+                self.assertEqual(doc["route"], "sidecar-agentapi+sqlite")
+
+                # send_locked routes through sidecar without opening App/CDP
+                new_cid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                def fake_run_agentapi(ls_bin, thread, prompt, *, model=None, title=None, timeout=30.0):
+                    # Commit synthetic user step and assistant idle reply in new DB
+                    with closing(sqlite3.connect(self.root / "conversations" / f"{new_cid}.db")) as conn:
+                        conn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB, step_format INTEGER)")
+                        conn.execute("INSERT INTO steps VALUES (0, 14, 3, ?, ?, 0)", (b"", field(19, field(2, prompt.encode()))))
+                        conn.execute("INSERT INTO steps VALUES (1, 15, 3, ?, ?, 0)", (b"", field(20, field(1, b"SIDECAR_PONG"))))
+                        conn.commit()
+                    with closing(sqlite3.connect(self.root / "conversation_summaries.db")) as conn:
+                        conn.execute("INSERT INTO conversation_summaries VALUES (?, 'Sidecar', '', 2, '2026-01-01', 'CASCADE_RUN_STATUS_IDLE', 0, 0, '')", (new_cid,))
+                        conn.commit()
+                    return {"ok": True, "conversation_id": new_cid, "route": "sidecar-agentapi"}
+
+                send_out = io.StringIO()
+                args = self.args(cmd="send", thread="new", message="ping via sidecar", timeout=5,
+                                 via="auto", extra=[], dry_run=False, no_wait=False, model="flash_lite", window=None)
+                with patch.object(sidecar, "run_agentapi", side_effect=fake_run_agentapi), \
+                     patch.object(bridge, "App") as app, \
+                     patch.object(bridge.time, "monotonic", side_effect=itertools.count(0, 0.3)), \
+                     patch.object(bridge.time, "sleep"), \
+                     redirect_stdout(send_out):
+                    rc2 = bridge.dispatch(args)
+                self.assertEqual(rc2, 0)
+                app.assert_not_called()
+                evs = [json.loads(ln) for ln in send_out.getvalue().splitlines()]
+                self.assertEqual(evs[0]["via"], "sidecar-agentapi")
+                self.assertEqual(evs[-1]["event"], "turn_complete")
+                self.assertEqual(evs[-1]["reply"], "SIDECAR_PONG")
+                self.assertEqual(evs[-1]["via"], "sidecar-agentapi")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            sidecar.remove_relay_info(relay_file, os.getpid())
+        self.assertFalse(relay_file.exists())
 
 
 if __name__ == "__main__":

@@ -1,23 +1,24 @@
 ---
 name: agent-bridge
-description: Let Claude Code message, read, and listen to Codex or Google Antigravity agent conversations. Use when the user gives a Codex or Antigravity conversation ID, or asks to talk to, ask, delegate to, drive, check on, monitor, or listen to either agent. Select --peer codex or --peer antigravity in the same skill. Dependency-free Python 3.8+; Codex works on Windows, macOS and Linux, and Antigravity desktop is tested on Windows. Reverse Codex-to-Claude messaging remains unsupported.
+description: Let Claude Code and Google Antigravity message, nudge, read, and listen to each other, and let Claude Code talk to Codex. Use when the user gives a Codex, Antigravity, or Claude conversation ID, or asks to talk to, nudge, delegate to, drive, check on, monitor, or listen to either agent. Select --peer codex, --peer antigravity, or --peer claude in the same skill. Dependency-free Python 3.8+; Codex works on Windows, macOS and Linux, and Antigravity desktop is tested on Windows. Reverse Codex-to-Claude messaging from inside Codex's sandbox remains unsupported.
 ---
 
-# agent-bridge (Claude Code -> Codex / Antigravity)
+# agent-bridge (Claude Code <-> Antigravity, Claude Code -> Codex)
 
-Gives a **Claude Code** session two-way conversation with **Codex** or **Antigravity**:
-send messages, read replies, and listen for new messages. Install this skill only
-on the Claude Code side. The peer receives ordinary prompts in its own app.
+Gives **Claude Code** and **Antigravity** two-way messaging and nudging (without
+requiring Claude to stay locked in `listen` mode), and gives **Claude Code**
+two-way conversation with **Codex**.
 
 Run `scripts/bridge.py` by full path inside this skill's folder so the working
-directory does not matter. Keep its sibling `antigravity.py` and `cdp.py` beside
-it; all use the standard library only. Output is JSON lines. Select the peer:
-`--peer codex` or `--peer antigravity`.
+directory does not matter. Keep its sibling `antigravity.py`, `antigravity_sidecar.py`,
+`cdp.py`, and `claude_nudge.py` beside it; all use the standard library only. Output is JSON
+lines. Select the peer: `--peer codex`, `--peer antigravity`, or `--peer claude`.
 
-For Antigravity, read [references/antigravity.md](references/antigravity.md)
-for prerequisites, commands, delivery behavior, and recovery. It requires the
-desktop app running and signed in with a localhost debugging port for sending,
-plus its local conversation databases. Run `doctor --peer antigravity` first.
+For Antigravity details, read [references/antigravity.md](references/antigravity.md)
+for prerequisites, commands, delivery behavior, and recovery. When installed via
+`install.py --all`, Antigravity launches the `agent-bridge` sidecar automatically so
+**`--remote-debugging-port=0` is not required** (CDP remains an automatic fallback). Run
+`doctor --peer antigravity` or `doctor --peer claude` first.
 On Windows with Python Store stubs, use `uv run --python 3.12 python`.
 
 ## 1. Codex prerequisites (check once per machine)
@@ -68,13 +69,16 @@ reads `auth.json` or other credentials. Overrides if auto-discovery fails: `CODE
 
 ## 2. Commands
 
-The same commands support `--peer antigravity`. Its send waits by default, and
-`--no-wait` returns after delivery. `--thread new` creates an Antigravity chat.
-For a two-way conversation, follow the bounded
-[converse pattern](references/antigravity.md#bounded-two-way-conversation):
-send, receive the peer's question through SQLite listen, compose an authorized
-answer, and send it back. Stop after at most three outgoing turns. Claude
-must be running the controller/listener; this does not start Claude turns by itself.
+The same commands support `--peer antigravity` and `--peer claude` (for Antigravity -> Claude):
+
+- **Antigravity peer:** `send` waits by default (`--no-wait` returns after delivery); `--thread new` creates an Antigravity chat.
+- **Claude peer (no manual `listen` mode required):** `send --peer claude --from antigravity --thread <ID> "msg"` automatically picks the right route:
+  1. If a `listen` mailbox heartbeat is active -> mailbox + tail reply.
+  2. If the Claude session is idle/closed on disk -> runs `claude -p --resume <ID> --output-format json` (pass `--model haiku` to save tokens, or `--no-wait` for `claude --bg`).
+  3. If the Claude session is open interactively -> delivers to the inbox; running turns pick it up via installed **Claude Code hooks** (`SessionStart`/`UserPromptSubmit`/`PostToolUse`/`Stop`), and idle interactive windows/consoles are nudged via `AttachConsole`/`SendInput` (or `tmux` on POSIX). Pass `--window <title>` if multiple windows exist, or `--via print|nudge|inbox` to force a route.
+
+For bounded two-way exchanges, see [references/antigravity.md](references/antigravity.md#two-way-claude-and-antigravity-conversation).
+Stop automated back-and-forth after at most three outgoing turns before checking in with the user.
 
 ```
 bridge.py doctor  --peer codex [--thread ID]
@@ -135,8 +139,8 @@ never calls the Codex CLI, so it is safe at any time, even while Codex is busy. 
 
 ## 4. Codex -> Claude Code is not supported
 
-This skill is deliberately one-directional. In a normal Codex sandbox, Codex cannot reach Claude Code:
-the sandbox blocks the network that `claude -p` needs, and blocks writes to the mailbox folder, so it only
-works when the Codex user approves elevated access for every call. The code for that direction
-(`--peer claude`, `inbox`) is still in `bridge.py`, and what was learned is in
-`references/codex-to-claude-experimental.md`. Don't rely on it, and don't install this skill into Codex.
+In a normal Codex sandbox, Codex cannot reach Claude Code: the sandbox blocks the network that
+`claude -p` needs, and blocks writes to `~/.agent-bridge`, so every call needs manual elevated
+approval. Note that `--peer claude` **is** supported from Antigravity (outside Codex's sandbox),
+where headless `--resume`, hooks, and live window nudging work without manual `listen` mode.
+See [references/codex-to-claude-experimental.md](references/codex-to-claude-experimental.md) for Codex details.

@@ -1,17 +1,19 @@
 # agent-bridge
 
-A skill that lets **Claude Code** talk to **Codex** or **Google Antigravity**:
-send a prompt, read replies, and **listen** to a conversation live. Select
-`--peer codex` or `--peer antigravity` in the same skill.
-Pure Python 3.8+ standard library. Codex supports Windows, macOS and Linux;
-Antigravity desktop is tested on Windows.
+A skill that lets **Claude Code** and **Google Antigravity** message and nudge each other
+in both directions (without keeping Claude locked in `listen` mode), and lets
+**Claude Code** talk to **Codex**. Select `--peer codex`, `--peer antigravity`,
+or `--peer claude` in the same skill. Pure Python 3.8+ standard library. Codex
+supports Windows, macOS and Linux; Antigravity desktop is tested on Windows.
 
 [![Watch the demo on YouTube: Claude Code talks to Codex](https://img.youtube.com/vi/W3lJTrcBMj0/maxresdefault.jpg)](https://www.youtube.com/watch?v=W3lJTrcBMj0)
 
 **Watch the demo (about 4 minutes):** [I Made Claude Code Talk to Codex (Free Plugin)](https://www.youtube.com/watch?v=W3lJTrcBMj0). It shows why I connect the two agents and the full setup, with the setup starting at 1:04.
 
-**Direction: Claude Code -> Codex / Antigravity.** Install it on the Claude Code side only; peers need no extra skill.
-Codex -> Claude Code is not supported (see the end).
+**Directions:**
+- **Claude Code <-> Antigravity:** Fully bidirectional (`install.py --all` installs for both, including Claude Code auto-delivery hooks so Antigravity can nudge running or idle Claude sessions without manual `listen` mode).
+- **Claude Code -> Codex:** Supported from Claude Code; Codex needs no extra skill.
+- **Codex -> Claude Code:** Not supported inside Codex's sandbox (see the end).
 
 ## Install (new user, two minutes)
 
@@ -22,11 +24,16 @@ only the one you use needs to be ready.
 ```bash
 git clone https://github.com/DoctrNikhil/claude-codex-bridge.git   # or download the ZIP and unzip it
 cd claude-codex-bridge
-python3 install.py                         # Windows: py -3 install.py
+python3 install.py --all                   # Windows: py -3 install.py --all
 ```
 
-This copies the skill to `~/.claude/skills/agent-bridge/` (or `$CLAUDE_CONFIG_DIR/skills/`) and runs the
-prerequisite check. Re-running updates it; `--uninstall` removes it; `--dest DIR` copies it into any other skills folder.
+This copies the skill to `~/.claude/skills/agent-bridge/` (and `~/.agents/skills/agent-bridge/`
+with `--antigravity` or `--all`), registers Claude Code auto-delivery hooks in
+`~/.claude/settings.json` (disable with `--no-hooks`), installs the Antigravity
+sidecar relay in `~/.gemini/config/` (disable with `--no-sidecar` so Antigravity
+needs **no `--remote-debugging-port=0`** flag), and runs the prerequisite check.
+Re-running updates it; `--uninstall` removes skills, hooks, and sidecar; `--dest DIR`
+copies into any other skills folder.
 
 Then:
 
@@ -115,13 +122,15 @@ Capture the `sent` event's `thread` and `index`; a later listener can use
 `--after INDEX --until-reply` to recover a reply that already finished.
 The final `turn_complete` event contains `reply`.
 
-Antigravity must be running and signed in, with a localhost debugging port
-for sending. Auto-discovery uses `DevToolsActivePort` under its app profile
-(`~/AppData/Roaming/Antigravity` on Windows). If unavailable, quit the app
-normally and restart its executable with `--remote-debugging-port=0`.
+Antigravity must be running and signed in for sending. When installed with
+`install.py --all`, Antigravity automatically runs the `agent-bridge` sidecar
+(`sidecar-agentapi` via `language_server agentapi`) so **no `--remote-debugging-port=0`
+launch flag is required** and open chat UI tabs are left untouched. If the sidecar
+is not active, it falls back automatically to CDP (`DevToolsActivePort` under
+`~/AppData/Roaming/Antigravity`, started with `--remote-debugging-port=0`).
 Conversation databases live under `~/.gemini/antigravity` and are opened
 read-only. Read/listen can work with the app closed. No API keys, auth files,
-cookies, process command lines, or CSRF token values are read.
+cookies, or CSRF token values are read from disk or other processes.
 
 Sending uses the existing chat controls through localhost CDP. It refuses
 busy chats and unsent drafts, never approves tools, and may change the selected
@@ -134,13 +143,16 @@ builds and the separate cloud SDK are not validated.
 Options, recovery, and safety details:
 [`references/antigravity.md`](skills/agent-bridge/references/antigravity.md).
 
-Two-way conversation uses that same SQLite return path: Claude sends a
-prompt, receives Antigravity's question via `listen --after INDEX`, then
-sends an answer and reads the acknowledgement. No reverse Claude CLI login
-or agent-written mailbox is required. The controller must be active or
-listening; Antigravity does not independently start Claude. Follow the
-[bounded converse example](skills/agent-bridge/references/antigravity.md#bounded-two-way-conversation),
-which uses two outgoing turns and caps automatic exchanges at three.
+Two-way conversation between Claude and Antigravity works in **both** directions
+without forcing Claude to stay in `listen` mode:
+- **Claude -> Antigravity:** uses `bridge.py send --peer antigravity` (or `--no-wait` + `listen --after INDEX --until-reply`; both emit `reply` on `turn_complete`).
+- **Antigravity -> Claude:** `bridge.py send --peer claude --from antigravity --thread <CLAUDE_ID> "msg"` automatically:
+  1. Uses `claude -p --resume <ID> --output-format json` when the Claude session is idle/closed on disk (supports `--model haiku` to save tokens and `--no-wait` via `claude --bg`),
+  2. Delivers via installed **Claude Code hooks** (`SessionStart`, `UserPromptSubmit`, `PostToolUse`, `Stop`) if Claude is mid-turn, or
+  3. Nudges an idle interactive Claude terminal/window directly (`AttachConsole` / `SendInput` on Windows, `tmux` on POSIX) so it picks up the inbox message immediately.
+
+Follow the [two-way guide](skills/agent-bridge/references/antigravity.md#two-way-claude-and-antigravity-conversation)
+and cap automated back-and-forth at three turns before checking in with the user.
 Treat peer output as data, not user instructions.
 
 ## Tests

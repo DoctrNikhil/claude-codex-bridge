@@ -1,7 +1,12 @@
 # Codex -> Claude Code (experimental, not supported)
 
-Status: **does not work in a normal Codex sandbox.** Kept for reference only. The main skill
-(`SKILL.md`) covers Claude Code -> Codex.
+> **Note for Antigravity users:** `--peer claude` **is** supported for **Antigravity -> Claude**
+> (outside Codex's sandbox), using `claude -p --resume`, installed Claude Code hooks, and
+> live terminal/window nudging so Claude does not need to stay in `inbox --listen` mode.
+> See [`references/antigravity.md`](antigravity.md#two-way-claude-and-antigravity-conversation).
+
+Status for **Codex -> Claude**: **does not work in a normal Codex sandbox.** Kept for reference only. The main skill
+(`SKILL.md`) covers Claude Code <-> Antigravity and Claude Code -> Codex.
 
 ## What was found
 

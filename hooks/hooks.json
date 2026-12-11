@@ -1,0 +1,49 @@
+{
+  "description": "Auto-deliver agent-bridge inbox messages to Claude Code sessions without manual listen mode",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'p=\"${CLAUDE_PLUGIN_ROOT:-}\"; [ -f \"$p/skills/agent-bridge/scripts/hook.sh\" ] || p='\\''${CLAUDE_PLUGIN_ROOT}'\\''; exec sh \"$p/skills/agent-bridge/scripts/hook.sh\" SessionStart'",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'p=\"${CLAUDE_PLUGIN_ROOT:-}\"; [ -f \"$p/skills/agent-bridge/scripts/hook.sh\" ] || p='\\''${CLAUDE_PLUGIN_ROOT}'\\''; exec sh \"$p/skills/agent-bridge/scripts/hook.sh\" UserPromptSubmit'",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'p=\"${CLAUDE_PLUGIN_ROOT:-}\"; [ -f \"$p/skills/agent-bridge/scripts/hook.sh\" ] || p='\\''${CLAUDE_PLUGIN_ROOT}'\\''; exec sh \"$p/skills/agent-bridge/scripts/hook.sh\" PostToolUse'",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'p=\"${CLAUDE_PLUGIN_ROOT:-}\"; [ -f \"$p/skills/agent-bridge/scripts/hook.sh\" ] || p='\\''${CLAUDE_PLUGIN_ROOT}'\\''; exec sh \"$p/skills/agent-bridge/scripts/hook.sh\" Stop'",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

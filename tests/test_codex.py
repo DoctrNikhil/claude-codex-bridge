@@ -55,6 +55,48 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(result.exception.code, 0)
         self.assertEqual(dispatch.call_args[0][0].cmd, "doctor")
 
+    def test_read_last_zero_returns_empty_and_filters_only(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            log = pathlib.Path(tmp) / "rollout.jsonl"
+            lines = [
+                json.dumps({"type": "response_item", "payload": {
+                    "type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}}),
+                json.dumps({"type": "response_item", "payload": {
+                    "type": "message", "role": "assistant", "phase": "final_answer",
+                    "content": [{"type": "output_text", "text": "hello"}]}}),
+            ]
+            log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            out = io.StringIO()
+            args = argparse.Namespace(peer="codex", thread="t1", last=0, all=False, max_chars=0, only=None, after=None)
+            with patch.object(bridge, "resolve_thread", return_value=("t1", str(log))), redirect_stdout(out):
+                bridge.cmd_read(args)
+            self.assertEqual(out.getvalue(), "")
+
+            out2 = io.StringIO()
+            args2 = argparse.Namespace(peer="codex", thread="t1", last=10, all=False, max_chars=0, only="assistant", after=None)
+            with patch.object(bridge, "resolve_thread", return_value=("t1", str(log))), redirect_stdout(out2):
+                bridge.cmd_read(args2)
+            rows = [json.loads(x) for x in out2.getvalue().splitlines()]
+            self.assertEqual([(r["role"], r["text"], r["peer"]) for r in rows], [("assistant", "hello", "codex")])
+
+    def test_send_codex_falls_back_to_task_complete_last_agent_message(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            log = pathlib.Path(tmp) / "rollout.jsonl"
+            log.write_text("", encoding="utf-8")
+            args = argparse.Namespace(peer="codex", thread="t1", via="queue", no_wait=False,
+                                      timeout=5, interval=0.01, extra=[])
+            tail_events = [
+                {"role": "user", "text": "[agent-bridge] (msg abc123): ping", "phase": ""},
+                {"event": "turn_complete", "text": "PONG_FROM_TASK_COMPLETE"},
+            ]
+            fake_proc = argparse.Namespace(returncode=0, stdout="", stderr="")
+            with patch.object(bridge, "run", return_value=fake_proc), \
+                 patch.object(bridge, "tail", return_value=iter(tail_events)):
+                via, reply = bridge.send_codex(args, "t1", str(log), "codex", "msg", "abc123", tmp)
+            self.assertEqual((via, reply), ("queue", "PONG_FROM_TASK_COMPLETE"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -54,11 +54,18 @@ class CDP:
                 raise BridgeError("Antigravity closed the WebSocket handshake")
             self.buffer.extend(chunk)
             if len(self.buffer) > 65536:
+                self.close()
                 raise BridgeError("Invalid WebSocket handshake")
         head, rest = bytes(self.buffer).split(b"\r\n\r\n", 1)
         self.buffer = bytearray(rest)
-        accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
-        if b" 101 " not in head.split(b"\r\n")[0] or accept.lower() not in head.lower():
+        accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        status_line = head.split(b"\r\n", 1)[0]
+        headers = {}
+        for hline in head.decode("latin-1").split("\r\n")[1:]:
+            if ":" in hline:
+                k, v = hline.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        if b" 101 " not in status_line or headers.get("sec-websocket-accept") != accept:
             self.close()
             raise BridgeError("Antigravity rejected the WebSocket handshake")
 
@@ -127,7 +134,10 @@ class CDP:
         deadline = time.monotonic() + self.timeout
         while time.monotonic() < deadline:
             self.sock.settimeout(max(0.1, deadline - time.monotonic()))
-            msg = self._message()
+            try:
+                msg = self._message()
+            except (socket.timeout, TimeoutError) as exc:
+                raise BridgeError("Antigravity debugging request timed out") from exc
             if msg.get("id") != ident:
                 continue
             if "error" in msg:
@@ -137,6 +147,8 @@ class CDP:
 
     def evaluate(self, expression):
         result = self.call("Runtime.evaluate", {"expression": expression, "returnByValue": True, "awaitPromise": True})
-        if result.get("exceptionDetails"):
-            raise BridgeError(str(result["exceptionDetails"].get("text", "JavaScript failed")))
+        details = result.get("exceptionDetails")
+        if details:
+            exc_desc = (details.get("exception") or {}).get("description")
+            raise BridgeError(str(exc_desc or details.get("text", "JavaScript failed")))
         return result.get("result", {}).get("value")

@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""agent-bridge: let Claude Code message, read and listen to Codex or Antigravity.
+"""agent-bridge: bidirectional Claude Code <-> Antigravity and Claude Code -> Codex.
 
-Supported peers: --peer codex and --peer antigravity. The --peer claude / inbox paths exist but
-are experimental and unsupported (Codex's sandbox blocks them; see references/).
+Supported peers:
+    --peer antigravity  Claude <-> Antigravity (CDP UI + read-only SQLite)
+    --peer claude       Antigravity -> Claude (auto hooks, headless resume, or live window nudge)
+    --peer codex        Claude -> Codex (`codex queue` / `exec resume` + JSONL tailing)
+
+Codex -> Claude remains unsupported inside Codex's default sandbox (see references/).
 
 Pure Python 3.8+ standard library. Works on Windows, macOS and Linux.
 
@@ -12,19 +16,14 @@ Pure Python 3.8+ standard library. Works on Windows, macOS and Linux.
     bridge.py send     --peer P --thread ID  "message" | -   [--timeout S] [--dry-run]
     bridge.py listen   --peer P --thread ID  [--from-start] [--until-reply]
                                              [--only user|assistant] [--timeout S]
+    bridge.py hook     [--event NAME]
 
 --peer names the agent you are TALKING TO:
-    codex   -> sessions in $CODEX_HOME/sessions        (default ~/.codex)
+    codex       -> sessions in $CODEX_HOME/sessions        (default ~/.codex)
     antigravity -> local Electron chat UI + read-only SQLite conversations
-    claude  -> sessions in $CLAUDE_CONFIG_DIR/projects (default ~/.claude)
+    claude      -> sessions in $CLAUDE_CONFIG_DIR/projects (default ~/.claude)
 
---thread accepts a full id, a unique id prefix, or "latest".
-
-send   runs the peer's own CLI non-interactively against that session
-       (`codex exec resume <id> -` / `claude -p --resume <id>`), feeding the
-       message on stdin, and prints the peer's reply as JSON.
-listen tails the peer's on-disk session log and prints each new message as one
-       JSON line. It never calls the peer's CLI, so it is safe at any time.
+--thread accepts a full id, a unique id prefix, or "latest" (plus "new" on Antigravity).
 
 Output is always JSON lines on stdout; errors go to stderr with a non-zero exit.
 """
@@ -73,6 +72,21 @@ def session_root(peer: str) -> Path:
     return codex_home() if peer == "codex" else claude_home()
 
 
+def bridge_home() -> Path:
+    return Path(os.environ.get("AGENT_BRIDGE_HOME") or HOME / ".agent-bridge")
+
+
+def inbox_dir(peer: str, tid: str) -> Path:
+    return bridge_home() / "inbox" / peer / tid
+
+
+def _safe_mtime(path: str) -> float:
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
 def session_files(peer: str):
     if peer == "codex":
         root = codex_home()
@@ -86,7 +100,7 @@ def session_files(peer: str):
     if peer == "claude":   # sub-agent logs live in <session>/subagents/; they are not threads
         out = [f for f in out if UUID_RE.search(Path(f).stem)
                and "subagents" not in Path(f).parts]
-    return sorted(out, key=os.path.getmtime, reverse=True)
+    return sorted(out, key=_safe_mtime, reverse=True)
 
 
 def session_id_of(path: str) -> str:
@@ -262,52 +276,98 @@ def find_cli(peer: str, fatal: bool = True):
 
 
 # ----------------------------------------------------------------- commands
+def _thread_summary(peer: str, path: str):
+    cwd = None
+    first = None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for i, line in enumerate(fh):
+                if cwd is None and i <= 200:
+                    try:
+                        o = json.loads(line)
+                    except ValueError:
+                        o = None
+                    if isinstance(o, dict):
+                        cand = (o.get("payload") or {}).get("cwd") if peer == "codex" else o.get("cwd")
+                        if cand and Path(cand).is_dir():
+                            cwd = cand
+                if first is None:
+                    m = parse_line(peer, line)
+                    if m and m.get("role") == "user":
+                        first = m["text"][:100]
+                if (cwd is not None or i > 200) and first is not None:
+                    break
+    except OSError:
+        pass
+    return cwd, (first or "")
+
+
 def cmd_threads(a):
+    if a.limit < 0:
+        die("--limit must be nonnegative.")
     for f in session_files(a.peer)[: a.limit]:
-        first = next((m for m in read_messages(a.peer, f) if m["role"] == "user"), None)
+        cwd, first = _thread_summary(a.peer, f)
         emit({"thread": session_id_of(f),
-              "modified": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(os.path.getmtime(f))),
-              "cwd": session_cwd(a.peer, f),
-              "first_user_message": (first["text"][:100] if first else "")})
+              "peer": a.peer,
+              "modified": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(_safe_mtime(f))),
+              "cwd": cwd,
+              "first_user_message": first})
 
 
 def cmd_read(a):
+    if getattr(a, "last", 10) < 0 or getattr(a, "max_chars", 0) < 0:
+        die("--last and --max-chars must be nonnegative.")
     tid, path = resolve_thread(a.peer, a.thread)
     msgs = read_messages(a.peer, path)
     if not a.all:
         msgs = [m for m in msgs if m["role"] == "user" or is_final(m)]
-    for m in msgs[-a.last:]:
-        emit({"thread": tid, **clip(m, a.max_chars)})
+    if getattr(a, "after", None) is not None:
+        msgs = [m for i, m in enumerate(msgs) if i > a.after]
+    if getattr(a, "only", None):
+        msgs = [m for m in msgs if m["role"] == a.only]
+    tail_msgs = msgs[-a.last:] if a.last else []
+    for m in tail_msgs:
+        emit({"thread": tid, "peer": a.peer, **clip(m, a.max_chars)})
 
 
 def tail(peer, path, pos, interval, deadline):
-    """Yield parsed log entries appended after byte offset `pos`; yield
-    {'event': 'timeout'} and stop at `deadline`."""
+    """Yield parsed log entries appended after monotonic byte offset `pos`; yield
+    {'event': 'timeout'} and stop at monotonic `deadline`."""
     buf = b""
     while True:
-        size = os.path.getsize(path)
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            size = pos
         if size < pos:               # file rotated/truncated
             pos, buf = 0, b""
         if size > pos:
-            with open(path, "rb") as fh:
-                fh.seek(pos)
-                buf += fh.read()
-                pos = fh.tell()
-            *lines, buf = buf.split(b"\n")   # keep trailing partial line
-            for raw in lines:
-                m = parse_line(peer, raw.decode("utf-8", errors="replace"))
-                if m:
-                    yield m
-        if deadline and time.time() > deadline:
+            try:
+                with open(path, "rb") as fh:
+                    fh.seek(pos)
+                    buf += fh.read()
+                    pos = fh.tell()
+            except OSError:
+                pass
+            else:
+                *lines, buf = buf.split(b"\n")   # keep trailing partial line
+                for raw in lines:
+                    m = parse_line(peer, raw.decode("utf-8", errors="replace"))
+                    if m:
+                        yield m
+        if deadline and time.monotonic() > deadline:
             yield {"event": "timeout"}
             return
-        time.sleep(interval)
+        sleep_s = min(interval, max(0.0, deadline - time.monotonic())) if deadline else interval
+        if sleep_s > 0:
+            time.sleep(sleep_s)
 
 
 def run(cmd, body, cwd, timeout, peer, tid):
+    kw = {"input": body} if body is not None else {"stdin": subprocess.DEVNULL}
     try:
-        return subprocess.run(cmd, input=body, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=timeout, cwd=cwd)
+        return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout, cwd=cwd, **kw)
     except subprocess.TimeoutExpired:
         die(f"{peer} CLI did not finish within {timeout}s; it may still be working. "
             f"Check with: listen --peer {peer} --thread {tid} --until-reply", 3)
@@ -318,7 +378,7 @@ def send_codex(a, tid, path, cli, body, nonce, cwd):
     Codex desktop app has the thread open (exec resume fails with 'active writer').
     `exec resume` is the fallback for idle threads. Returns (via, reply)."""
     pos = os.path.getsize(path)
-    deadline = time.time() + a.timeout
+    deadline = time.monotonic() + a.timeout
     tried = []
     if a.via in ("auto", "queue"):
         r = run([cli, "queue", "--thread", tid, "--message", body] + a.extra, None, cwd, 60, a.peer, tid)
@@ -335,62 +395,197 @@ def send_codex(a, tid, path, cli, body, nonce, cwd):
                     mine = True
                 elif mine and is_final(m):
                     reply = m["text"]
-                elif mine and m.get("event") == "turn_complete" and reply is not None:
-                    return "queue", reply
+                elif mine and m.get("event") == "turn_complete":
+                    final = reply if reply is not None else (m.get("text") or None)
+                    if final is not None:
+                        return "queue", final
                 elif mine and m.get("event") == "turn_aborted":
-                    return "queue", reply or "(turn aborted)"
+                    return "queue", reply or m.get("text") or "(turn aborted)"
         tried.append("queue: " + ((r.stderr or r.stdout or "").strip()[-300:] or f"exit {r.returncode}"))
         if a.via == "queue":
             die("codex queue failed: " + tried[-1], 4)
-    out_file = os.path.join(tempfile.gettempdir(), f"agent-bridge-{os.getpid()}.txt")
-    cmd = [cli, "exec", "resume", tid, "--skip-git-repo-check", "-o", out_file] + a.extra + ["-"]
-    r = run(cmd, body, cwd, a.timeout, a.peer, tid)
-    reply = ""
-    if os.path.exists(out_file):
-        reply = Path(out_file).read_text(encoding="utf-8", errors="replace").strip()
-        os.unlink(out_file)
-    reply = reply or (r.stdout or "").strip()
-    if r.returncode != 0 and not reply:
-        tried.append("exec resume: " + (r.stderr or "").strip()[-400:])
-        die("could not deliver message to codex. " + " | ".join(tried), 4)
-    return "exec", reply
+    fd, out_file = tempfile.mkstemp(prefix="agent-bridge-", suffix=".txt")
+    os.close(fd)
+    try:
+        cmd = [cli, "exec", "resume", tid, "--skip-git-repo-check", "-o", out_file] + a.extra + ["-"]
+        r = run(cmd, body, cwd, a.timeout, a.peer, tid)
+        reply = ""
+        if os.path.exists(out_file):
+            reply = Path(out_file).read_text(encoding="utf-8", errors="replace").strip()
+        reply = reply or (r.stdout or "").strip()
+        if r.returncode != 0 and not reply:
+            tried.append("exec resume: " + (r.stderr or "").strip()[-400:])
+            die("could not deliver message to codex. " + " | ".join(tried), 4)
+        return "exec", reply
+    finally:
+        try:
+            os.unlink(out_file)
+        except OSError:
+            pass
+
+
+def _parse_claude_print_json(stdout: str):
+    raw = (stdout or "").strip()
+    if not raw:
+        return None
+    for candidate in (raw, raw.splitlines()[-1]):
+        try:
+            obj = json.loads(candidate)
+            if isinstance(obj, dict) and ("result" in obj or "is_error" in obj):
+                return obj
+        except ValueError:
+            continue
+    return None
+
+
+def _run_claude_print(cli, tid, body, cwd, timeout, extra, *, model=None, no_wait=False):
+    model_args = ["--model", model] if model else []
+    if no_wait:
+        if "\n" not in body and len(body) < 4000:
+            r = run([cli, "--bg", "--resume", tid] + model_args + extra + ["--", body], None, cwd, 30, "claude", tid)
+            if r.returncode == 0:
+                return "bg", None
+        tf = tempfile.TemporaryFile("w+b")
+        tf.write(body.encode("utf-8"))
+        tf.seek(0)
+        kw = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
+        subprocess.Popen([cli, "-p", "--resume", tid] + model_args + extra, stdin=tf,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=cwd, **kw)
+        tf.close()
+        return "print", None
+    cmd = [cli, "-p", "--resume", tid, "--output-format", "json"] + model_args + extra
+    r = run(cmd, body, cwd, timeout, "claude", tid)
+    parsed = _parse_claude_print_json(r.stdout)
+    if parsed is not None:
+        reply = str(parsed.get("result") or "").strip()
+        if r.returncode == 0 and not parsed.get("is_error"):
+            return "print", reply
+        why = reply or (r.stderr or "").strip()[-300:] or f"exit {r.returncode}"
+        return None, why
+    reply = (r.stdout or "").strip()
+    if r.returncode == 0:
+        return "print", reply
+    return None, (r.stderr or reply or f"exit {r.returncode}").strip()[-300:]
+
+
+def _wait_claude_log_reply(path, pos, nonce, interval, deadline):
+    """Tail Claude's session log after `pos` until a final assistant message appears."""
+    saw_mine = False
+    for m in tail("claude", path, pos, interval, deadline):
+        if m.get("event") == "timeout":
+            return None
+        if m.get("role") == "user" and nonce in m.get("text", ""):
+            saw_mine = True
+            continue
+        if is_final(m):
+            if saw_mine or m.get("text"):
+                return m["text"]
+    return None
 
 
 def send_claude(a, tid, path, cli, body, nonce, cwd):
-    """Claude Code. A session that is open and running does not see turns appended by
-    `claude -p --resume` (that edits the log behind its back), so when a live listener is
-    watching the mailbox we deliver there. Otherwise `claude -p --resume` runs the turn directly.
-    Returns (via, reply)."""
-    live = listener_alive("claude", tid)
-    via = a.via if a.via in ("print", "inbox") else ("inbox" if live or not cli else "print")
-    if via == "print":
+    """Deliver a message to Claude Code without requiring manual `listen` mode.
+
+    1. Live `inbox --listen` listener -> inbox + tail reply.
+    2. Idle/closed session on disk     -> `claude -p --resume <tid>` (or `--bg`).
+    3. Live interactive session         -> inbox + hook auto-pickup (if mid-turn)
+                                           or safe single-target console/window/tmux nudge.
+    """
+    import claude_nudge
+
+    timeout = getattr(a, "timeout", 600)
+    interval = getattr(a, "interval", 1.0)
+    extra = getattr(a, "extra", [])
+    model = getattr(a, "model", None)
+    window_hint = getattr(a, "window", None)
+
+    live_listener = listener_alive("claude", tid)
+    active = claude_nudge.find_active_session(cli, tid, cwd=cwd) if (cli and not live_listener) else None
+    hooks_ok = claude_nudge.has_hooks_installed(claude_home())
+
+    if a.via == "print":
         if not cli:
             die("claude CLI not found; set CLAUDE_CLI_PATH or use --via inbox.")
-        r = run([cli, "-p", "--resume", tid] + a.extra, body, cwd, a.timeout, a.peer, tid)
-        reply = (r.stdout or "").strip()
-        if r.returncode == 0:
-            return "print", reply
-        why = (r.stderr or reply or f"exit {r.returncode}").strip()[-300:]
-        if a.via == "print":
-            die(f"claude CLI failed: {why}", 4)
-        emit({"warning": "claude -p could not run (" + why + "); using the mailbox instead"})
+        via, res = _run_claude_print(cli, tid, body, cwd, timeout, extra, model=model, no_wait=a.no_wait)
+        if via is None:
+            die(f"claude CLI failed: {res}", 4)
+        return via, res
+
+    if a.via == "auto" and not live_listener and active is None and cli:
+        via, res = _run_claude_print(cli, tid, body, cwd, timeout, extra, model=model, no_wait=a.no_wait)
+        if via is not None:
+            return via, res
+        emit({"warning": f"claude -p could not run ({res}); falling back to inbox/nudge"})
+
     pos = os.path.getsize(path)
-    where = send_inbox("claude", tid, body, nonce)
-    if a.no_wait or not live:
-        out = {"thread": tid, "sent": True, "via": "inbox", "msg": nonce, "file": where,
-               "note": "left in the mailbox; no live listener right now. The session sees it when it runs "
-                       "`inbox --peer claude --listen` (or `inbox`). Read its answer with `listen --peer claude`."}
-        emit(out)
-        sys.exit(0)
-    deadline = time.time() + a.timeout     # live listener: wait for its next finished answer
-    for m in tail("claude", path, pos, a.interval, deadline):
-        if m.get("event") == "timeout":
-            emit({"thread": tid, "sent": True, "via": "inbox", "msg": nonce, "file": where,
-                  "note": f"delivered to a live listener but no finished answer within {a.timeout}s; "
+    sender = getattr(a, "sender", None) or os.environ.get("AGENT_BRIDGE_SENDER") or other(a.peer)
+    where = send_inbox("claude", tid, body, nonce, sender=sender)
+    deadline = time.monotonic() + timeout
+
+    if a.via == "inbox" or (a.via == "auto" and live_listener):
+        if a.no_wait or not live_listener:
+            note = ("delivered to live listener" if live_listener else
+                    ("queued in inbox; installed hooks will auto-deliver on next prompt/tool/stop" if hooks_ok else
+                     "left in mailbox; no live listener right now. Run `inbox --peer claude --listen` or install hooks."))
+            emit({"thread": tid, "peer": "claude", "sent": True, "via": "inbox", "msg": nonce, "file": where, "note": note})
+            sys.exit(0)
+        reply = _wait_claude_log_reply(path, pos, nonce, interval, deadline)
+        if reply is None:
+            emit({"thread": tid, "peer": "claude", "sent": True, "via": "inbox", "msg": nonce, "file": where,
+                  "note": f"delivered to a live listener but no finished answer within {timeout}s; "
                           "keep watching with `listen --peer claude --until-reply`"})
             sys.exit(0)
-        if is_final(m):
-            return "inbox", m["text"]
+        return "inbox", reply
+
+    def _ack_offset(fallback_pos):
+        ack = inbox_dir("claude", tid) / f".ack-{nonce}"
+        if ack.is_file():
+            try:
+                off = int(json.loads(ack.read_text(encoding="utf-8")).get("offset", fallback_pos))
+                ack.unlink()
+                return max(fallback_pos, off)
+            except (OSError, ValueError, TypeError):
+                pass
+        return fallback_pos
+
+    # Live session without manual `inbox --listen`: check if active turn hook consumes it first.
+    if hooks_ok and claude_nudge.is_session_busy(path, active):
+        grace_until = time.monotonic() + min(2.5, max(0.5, timeout))
+        while time.monotonic() < grace_until:
+            if not Path(where).exists():
+                if a.no_wait:
+                    return "hook", None
+                wait_pos = _ack_offset(pos)
+                reply = _wait_claude_log_reply(path, wait_pos, nonce, interval, deadline)
+                if reply is None:
+                    die(f"delivered via hook, but no finished answer within {timeout}s. "
+                        f"Check with: listen --peer claude --thread {tid} --until-reply", 3)
+                return "hook", reply
+            time.sleep(0.2)
+
+    pid = (active or {}).get("pid")
+    nudged, nudge_detail = claude_nudge.nudge_session(
+        pid, tid, nonce, body, where, hooks_active=hooks_ok, window_hint=window_hint, cwd=cwd
+    )
+    if nudged:
+        if a.no_wait:
+            return f"nudge:{nudge_detail}", None
+        reply = _wait_claude_log_reply(path, _ack_offset(pos), nonce, interval, deadline)
+        if reply is None:
+            emit({"thread": tid, "peer": "claude", "sent": True, "via": f"nudge:{nudge_detail}", "msg": nonce, "file": where,
+                  "note": f"nudged live session ({nudge_detail}) but no finished answer within {timeout}s; "
+                          "check with `listen --peer claude --until-reply`"})
+            sys.exit(0)
+        return f"nudge:{nudge_detail}", reply
+
+    if a.via == "nudge":
+        die(f"could not nudge live Claude session ({nudge_detail}); pass --window <title> or use --via print", 4)
+
+    emit({"thread": tid, "peer": "claude", "sent": True, "via": "inbox", "msg": nonce, "file": where,
+          "note": f"queued in inbox ({nudge_detail}). "
+                  + ("Hooks will inject it on the session's next prompt/tool/stop." if hooks_ok
+                     else "Install hooks via `install.py`, pass `--window <title>`, or run `inbox --peer claude --listen`.")})
+    sys.exit(0)
 
 
 def cmd_send(a):
@@ -399,20 +594,28 @@ def cmd_send(a):
     body = a.message if a.message != "-" else sys.stdin.read()
     if not body.strip():
         die("empty message.")
+    sender = getattr(a, "sender", None) or os.environ.get("AGENT_BRIDGE_SENDER") or other(a.peer)
     nonce = uuid.uuid4().hex[:8]
-    body = f"{TAG} from {other(a.peer)} (msg {nonce}): {body}"
-    before = len(read_messages(a.peer, path))
+    body = f"{TAG} from {sender} (msg {nonce}): {body}"
     cwd = session_cwd(a.peer, path)
 
     if a.dry_run:
-        emit({"dry_run": True, "peer": a.peer, "via": a.via if a.peer == "codex" else ("inbox (live listener)" if listener_alive("claude", tid) else "claude -p --resume"),
+        via_desc = a.via
+        if a.peer == "claude":
+            if listener_alive("claude", tid):
+                via_desc = "inbox (live listener)"
+            else:
+                import claude_nudge
+                active = claude_nudge.find_active_session(cli, tid, cwd=cwd) if cli else None
+                via_desc = "nudge/hook (live session)" if active else "claude -p --resume"
+        emit({"dry_run": True, "peer": a.peer, "from": sender, "via": via_desc,
               "cli": cli, "cwd": cwd, "message_chars": len(body)})
         return
     if a.peer == "codex":
         via, reply = send_codex(a, tid, path, cli, body, nonce, cwd)
     else:
         via, reply = send_claude(a, tid, path, cli, body, nonce, cwd)
-    out = {"thread": tid, "sent": True, "via": via, "msg": nonce}
+    out = {"thread": tid, "peer": a.peer, "sent": True, "via": via, "msg": nonce}
     if reply is not None:
         out["reply"] = reply
     else:
@@ -421,15 +624,17 @@ def cmd_send(a):
 
 
 def cmd_listen(a):
+    if getattr(a, "timeout", 0) < 0 or getattr(a, "interval", 1.0) <= 0 or getattr(a, "max_chars", 0) < 0:
+        die("--timeout/--max-chars must be nonnegative and --interval must be positive.")
     tid, path = resolve_thread(a.peer, a.thread)
     pos = 0 if a.from_start else os.path.getsize(path)
-    deadline = time.time() + a.timeout if a.timeout else None
+    deadline = time.monotonic() + a.timeout if a.timeout else None
     seen_final = False
     emit({"event": "listening", "thread": tid, "peer": a.peer, "file": path})
     for m in tail(a.peer, path, pos, a.interval, deadline):
         if "event" in m:
-            emit({"thread": tid, **clip(m, a.max_chars)})
-            if a.until_reply and seen_final and m["event"] in ("turn_complete", "turn_aborted"):
+            emit({"thread": tid, "peer": a.peer, **clip(m, a.max_chars)})
+            if a.until_reply and m["event"] in ("turn_complete", "turn_aborted") and (seen_final or m.get("text")):
                 return
             if m["event"] == "timeout":
                 return
@@ -438,26 +643,28 @@ def cmd_listen(a):
             continue                 # our own outgoing message echoed back
         if a.only and m["role"] != a.only:
             continue
-        emit({"thread": tid, **clip(m, a.max_chars)})
+        emit({"thread": tid, "peer": a.peer, **clip(m, a.max_chars)})
         if a.until_reply and is_final(m):
             seen_final = True
             if a.peer == "claude":   # claude logs have no turn_complete event
                 return
 
 
-def inbox_dir(peer: str, tid: str) -> Path:
-    root = Path(os.environ.get("AGENT_BRIDGE_HOME") or HOME / ".agent-bridge")
-    return root / "inbox" / peer / tid
+def cmd_hook(a):
+    import claude_nudge
+    raw = sys.stdin.read()
+    resp = claude_nudge.handle_hook(raw, bridge_home(), event_override=a.event, keep=a.keep)
+    if resp is not None:
+        emit(resp)
 
 
-def send_inbox(peer, tid, body, nonce):
-    """Drop a message in the recipient's mailbox. Used when the peer's CLI cannot be driven
-    headlessly (e.g. `claude` is not logged in). The recipient reads it with `inbox`."""
+def send_inbox(peer, tid, body, nonce, sender=None):
+    """Drop a message in the recipient's mailbox for hook auto-delivery, nudge, or inbox listen."""
     d = inbox_dir(peer, tid)
     d.mkdir(parents=True, exist_ok=True)
     f = d / f"{time.strftime('%Y%m%dT%H%M%S')}-{nonce}.json"
     tmp = f.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"from": other(peer), "to": peer, "thread": tid, "msg": nonce,
+    tmp.write_text(json.dumps({"from": sender or other(peer), "to": peer, "thread": tid, "msg": nonce,
                                "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "text": body},
                               ensure_ascii=False), encoding="utf-8")
     tmp.replace(f)       # atomic, so a reader never sees a half-written file
@@ -573,10 +780,10 @@ def cmd_doctor(a):
                 logged = bool(json.loads(out).get("loggedIn"))
             except ValueError:
                 logged = rc == 0 and "not logged" not in out.lower()
-            add("claude logged in (needed for live replies)", logged,
-                "logged in" if logged else "not logged in -> only live sessions with a mailbox listener are reachable",
-                "Run `claude auth login` once to reach idle/closed Claude sessions. A running Claude "
-                "session is reachable without it if it runs `inbox --listen`.", level="optional")
+            add("claude logged in (needed for headless resume)", logged,
+                "logged in" if logged else "not logged in -> headless `claude -p --resume` unavailable",
+                "Run `claude auth login` once to reach idle/closed Claude sessions. Live sessions "
+                "can still receive nudges or hook-delivered inbox messages.", level="optional")
 
     root = session_root(peer)
     n = len(session_files(peer))
@@ -591,8 +798,8 @@ def cmd_doctor(a):
             if peer == "claude":
                 live = listener_alive("claude", tid)
                 add("session has a live mailbox listener", live,
-                    "yes: sends go to its mailbox" if live else "no: sends use `claude -p --resume`",
-                    "Only needed for a RUNNING session: have it run `inbox --peer claude --thread <id> --listen`.",
+                    "yes: sends go straight to its listener" if live else "no: sends use `claude -p --resume`, hooks, or window nudge",
+                    "Optional: hooks and window nudge work without running `inbox --listen`.",
                     level="optional")
             cwd = session_cwd(peer, path)
             add("thread's original folder still exists", cwd is not None, cwd or "missing",
@@ -602,8 +809,17 @@ def cmd_doctor(a):
             add("thread exists", False, f"'{a.thread}' not found",
                 f"Run `threads --peer {peer}` and copy a valid id.")
 
-    if peer == "claude":     # mailbox is only used by the unsupported Codex->Claude path
-        mb = Path(os.environ.get("AGENT_BRIDGE_HOME") or HOME / ".agent-bridge")
+    if peer == "claude":
+        import claude_nudge
+        hooks_ok = claude_nudge.has_hooks_installed(claude_home())
+        add("Claude auto-delivery hooks installed", hooks_ok,
+            "installed" if hooks_ok else "not installed (live sessions need --listen or window nudge)",
+            "Run `python3 install.py` (or install as Claude plugin) so running turns auto-receive inbox messages.",
+            level="optional")
+        sessions = claude_nudge.active_claude_sessions(cli) if cli else []
+        add("active Claude sessions detected", True, f"{len(sessions)} active via `claude agents --json`",
+            level="optional")
+        mb = bridge_home()
         try:
             mb.mkdir(parents=True, exist_ok=True)
             probe = mb / ".write-test"
@@ -656,12 +872,14 @@ def main():
     p = common("send"); p.add_argument("message", help="text, or '-' to read stdin")
     p.add_argument("--timeout", type=int, default=600)
     p.add_argument("--dry-run", action="store_true", help="show what would run, send nothing")
-    p.add_argument("--via", choices=["auto", "queue", "exec", "print", "inbox"], default="auto",
-                   help="codex: 'queue' (works while the Codex app has the thread open), 'exec' "
-                        "(codex exec resume, idle threads only). claude: 'print' (claude -p --resume, "
-                        "needs a logged-in claude CLI), 'inbox' (mailbox file). auto = best available")
+    p.add_argument("--from", dest="sender", help="sender label for bridge tag (default: inferred or AGENT_BRIDGE_SENDER)")
+    p.add_argument("--model", help="claude: model alias/id (e.g. haiku) for headless/background resume")
+    p.add_argument("--window", help="claude: window title substring when nudging a live interactive terminal/app")
+    p.add_argument("--via", choices=["auto", "queue", "exec", "print", "inbox", "nudge", "sidecar", "cdp"], default="auto",
+                   help="codex: 'queue' or 'exec'. claude: 'print', 'nudge', or 'inbox'. "
+                        "antigravity: 'sidecar' (no debug port needed) or 'cdp'. auto = best available")
     waiting = p.add_mutually_exclusive_group()
-    waiting.add_argument("--no-wait", action="store_true", help="codex queue or antigravity: return after delivery")
+    waiting.add_argument("--no-wait", action="store_true", help="codex queue, claude, or antigravity: return after delivery")
     waiting.add_argument("--wait", action="store_true", help="wait for the reply (the default)")
     p.add_argument("--interval", type=float, default=1.0)
     p.add_argument("--extra", nargs=argparse.REMAINDER, default=[],
@@ -685,6 +903,11 @@ def main():
     p.add_argument("--interval", type=float, default=1.0)
     p.add_argument("--max-chars", type=int, default=4000)
     p.set_defaults(f=cmd_inbox)
+
+    p = sub.add_parser("hook", help="Claude Code hook entrypoint: inject unread inbox messages without listen mode")
+    p.add_argument("--event", help="override hook_event_name from stdin JSON")
+    p.add_argument("--keep", action="store_true", help="do not move consumed messages to .read")
+    p.set_defaults(f=cmd_hook, peer="claude")
 
     a = ap.parse_args()
     try:
